@@ -281,4 +281,66 @@ class VisionEnginesTest {
         assertNull(bottomBanner.actionTargetBounds)
         assertNull(bottomBanner.googlePlayAdvanceBounds)
     }
+
+    @Test
+    fun `OcrAdTextMatcher strip probe detects embedded game ads while ignoring normal gameplay HUD`() {
+        val screenW = 1080
+        val screenH = 2400
+
+        // Embedded io.heseri.car scenario: "Google Play >>" top-right, "GET IT ON Google Play" + "تنزيل" bottom
+        val embeddedCarAd = OcrAdTextMatcher.evaluateStripProbeObservations(
+            topObservations = listOf(
+                OcrObservation("Google Play >>", BoundsRect(700, 70, 1030, 140), 88f)
+            ),
+            bottomObservations = listOf(
+                OcrObservation("GET IT ON Google Play", BoundsRect(40, 2140, 460, 2250), 90f),
+                OcrObservation("تنزيل", BoundsRect(740, 2140, 1020, 2250), 89f)
+            ),
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
+        assertTrue(embeddedCarAd.isAdDetected)
+        assertTrue(embeddedCarAd.hasGooglePlayAdvance)
+        assertEquals(BoundsRect(700, 70, 1030, 140), embeddedCarAd.googlePlayAdvanceBounds)
+
+        // Split bottom badge: "GET IT ON" + "Google Play" + "تنزيل" without top advance pill
+        val bottomBadgeOnly = OcrAdTextMatcher.evaluateStripProbeObservations(
+            topObservations = emptyList(),
+            bottomObservations = listOf(
+                OcrObservation("GET IT ON", BoundsRect(60, 2120, 250, 2170), 84f),
+                OcrObservation("Google Play", BoundsRect(60, 2180, 320, 2240), 89f),
+                OcrObservation("تنزيل", BoundsRect(780, 2150, 1020, 2240), 88f)
+            ),
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
+        assertTrue(bottomBadgeOnly.isAdDetected)
+        assertFalse(bottomBadgeOnly.hasGooglePlayAdvance)
+
+        // Sponsored / Arabic ad / Learn more
+        val sponsoredStrip = OcrAdTextMatcher.evaluateStripProbeObservations(
+            topObservations = listOf(OcrObservation("إعلان", BoundsRect(40, 60, 140, 110), 86f)),
+            bottomObservations = emptyList(),
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
+        assertTrue(sponsoredStrip.isAdDetected)
+
+        // Normal gameplay HUD (score, coin counter, mute icon, lone download pack) must NOT trigger ad mode
+        val normalGameplay = OcrAdTextMatcher.evaluateStripProbeObservations(
+            topObservations = listOf(
+                OcrObservation("SCORE 1450", BoundsRect(380, 60, 700, 120), 92f),
+                OcrObservation("LVL 4", BoundsRect(40, 60, 180, 120), 90f)
+            ),
+            bottomObservations = listOf(
+                OcrObservation("BRAKE", BoundsRect(60, 2120, 260, 2250), 91f),
+                OcrObservation("GAS", BoundsRect(820, 2120, 1020, 2250), 93f),
+                OcrObservation("Download", BoundsRect(420, 2180, 640, 2240), 85f)
+            ),
+            screenWidth = screenW,
+            screenHeight = screenH
+        )
+        assertFalse(normalGameplay.isAdDetected)
+        assertNull(normalGameplay.googlePlayAdvanceBounds)
+    }
 }

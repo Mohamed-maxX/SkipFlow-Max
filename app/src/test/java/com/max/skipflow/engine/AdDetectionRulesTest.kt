@@ -323,4 +323,56 @@ class AdDetectionRulesTest {
         assertTrue(AdDetectionRules.isNonGooglePlayStoreKeyword(null, "GetApps >", null))
         assertFalse(AdDetectionRules.isNonGooglePlayStoreKeyword(null, "Google Play >>", null))
     }
+
+    @Test
+    fun `detects unmistakable embedded game ad markers and paired Google Play download signals`() {
+        assertTrue(AdDetectionRules.hasExplicitAdContextText("Google Play >>", null))
+        assertTrue(AdDetectionRules.hasExplicitAdContextText(">| Google Play", null))
+        assertTrue(AdDetectionRules.hasExplicitAdContextText("GET IT ON Google Play", null))
+        assertTrue(AdDetectionRules.hasExplicitAdContextText("AdChoices", null))
+
+        // Paired embedded game ad signals: "تنزيل" + "Google Play", or "تنزيل" + corner X/mute
+        assertTrue(
+            AdDetectionRules.evaluatePairedAdSignals(
+                sawGooglePlay = true,
+                sawGetItOn = false,
+                sawDownloadOrInstall = true,
+                sawTopCornerActionOrMute = false
+            )
+        )
+        assertTrue(
+            AdDetectionRules.evaluatePairedAdSignals(
+                sawGooglePlay = false,
+                sawGetItOn = false,
+                sawDownloadOrInstall = true,
+                sawTopCornerActionOrMute = true
+            )
+        )
+        assertTrue(
+            AdDetectionRules.evaluatePairedAdSignals(
+                sawGooglePlay = true,
+                sawGetItOn = true,
+                sawDownloadOrInstall = false,
+                sawTopCornerActionOrMute = false
+            )
+        )
+
+        // Lone "تنزيل" or lone corner mute must never falsely trigger ad mode
+        assertFalse(
+            AdDetectionRules.evaluatePairedAdSignals(
+                sawGooglePlay = false,
+                sawGetItOn = false,
+                sawDownloadOrInstall = true,
+                sawTopCornerActionOrMute = false
+            )
+        )
+        assertFalse(
+            AdDetectionRules.evaluatePairedAdSignals(
+                sawGooglePlay = false,
+                sawGetItOn = false,
+                sawDownloadOrInstall = false,
+                sawTopCornerActionOrMute = true
+            )
+        )
+    }
 }

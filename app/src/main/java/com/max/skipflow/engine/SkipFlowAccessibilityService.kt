@@ -35,6 +35,7 @@ import com.max.skipflow.shizuku.ShizukuTapBridge
 import com.max.skipflow.vision.DetectedIconShape
 import com.max.skipflow.vision.OpenCvAdIconDetector
 import com.max.skipflow.vision.OpenCvTemplateEvaluator
+import com.max.skipflow.vision.StripAdProbeResult
 import com.max.skipflow.vision.TesseractOcrEngine
 import com.max.skipflow.vision.VisualIconDetection
 import kotlinx.coroutines.CoroutineScope
@@ -88,9 +89,14 @@ class SkipFlowAccessibilityService : AccessibilityService() {
     private var isAdScreenActive: Boolean = false
     @Volatile
     private var hasTappedGooglePlayAdvance: Boolean = false
+    @Volatile
+    private var embeddedAdConfirmedPackage: String? = null
+    @Volatile
+    private var embeddedAdConfirmedAtElapsedMs: Long = 0L
     private var adCurtainSuppressedSessionKey: String? = null
     private var lastScanElapsedMs: Long = 0L
     private var lastVisionScanStartedMs: Long = 0L
+    private var lastEmbeddedProbeStartedMs: Long = 0L
     private var lastSocialSwipeAtMs: Long = 0L
     private var lastAnnoyanceActionAtMs: Long = 0L
     private var lastPassiveExcludeScanAtMs: Long = 0L
@@ -409,6 +415,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
     private fun clearStaleAdState(newPackage: String? = currentActivityPackage) {
         isAdScreenActive = false
         hasTappedGooglePlayAdvance = false
+        clearEmbeddedAdSession()
         dismissAdCurtainAndRestoreAudio(clearSessionSuppression = true)
         if (newPackage != currentActivityPackage) {
             currentActivityPackage = newPackage
@@ -419,6 +426,29 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         lastScreenshotStatus = "-"
         visionGenerationId.incrementAndGet()
         multiStageStateMachine.reset()
+    }
+
+    private fun markEmbeddedAdSession(pkg: String, nowElapsed: Long) {
+        if (pkg == AdDetectionRules.YOUTUBE_PACKAGE || AdDetectionRules.isStrictlyExcludedPackage(pkg)) {
+            return
+        }
+        embeddedAdConfirmedPackage = pkg
+        embeddedAdConfirmedAtElapsedMs = nowElapsed
+    }
+
+    private fun clearEmbeddedAdSession() {
+        embeddedAdConfirmedPackage = null
+        embeddedAdConfirmedAtElapsedMs = 0L
+    }
+
+    private fun isEmbeddedAdSessionActive(pkg: String, nowElapsed: Long): Boolean {
+        if (pkg == AdDetectionRules.YOUTUBE_PACKAGE || AdDetectionRules.isStrictlyExcludedPackage(pkg)) {
+            return false
+        }
+        val confirmedAt = embeddedAdConfirmedAtElapsedMs
+        return embeddedAdConfirmedPackage == pkg &&
+            confirmedAt > 0L &&
+            (nowElapsed - confirmedAt) in 0..EMBEDDED_AD_SESSION_TTL_MS
     }
 
     private fun updateCurrentActivityTracking(eventPkg: String, rawClassName: CharSequence?) {
@@ -433,6 +463,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             currentActivityClassName = cls
             isAdScreenActive = isNewAdActivity
             hasTappedGooglePlayAdvance = false
+            clearEmbeddedAdSession()
             lastScreenshotStatus = "-"
             lastDebugDetail = "انتقال"
             visionGenerationId.incrementAndGet()
@@ -458,6 +489,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             isAdScreenActive = isNewAdActivity
             if (wasRealAd != isNewAdActivity) {
                 hasTappedGooglePlayAdvance = false
+                clearEmbeddedAdSession()
                 visionGenerationId.incrementAndGet()
                 lastScreenshotStatus = "-"
                 if (isNewAdActivity) {
@@ -677,6 +709,10 @@ class SkipFlowAccessibilityService : AccessibilityService() {
 
         var hasYouTubeAd = false
         var hasExplicitAdTreeText = false
+        var sawGooglePlayText = false
+        var sawGetItOnText = false
+        var sawDownloadOrInstallCta = false
+        var sawTopCornerActionOrMute = false
         var hasUnityPlayerSurface = false
         var hasRealWebView = false
         var hasCountdownTreeNode = false
@@ -693,6 +729,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         var annoyanceMatch: AnnoyanceMatch? = null
         val excludedCornerRects = mutableListOf<BoundsRect>()
         var realAdActivityActive = isCurrentActivityRealAdScreen(monitoredPackage)
+        var embeddedAdSessionActive = isEmbeddedAdSessionActive(monitoredPackage, nowElapsed)
         val preferTopLeftCorner = realAdActivityActive &&
             AdDetectionRules.isTtRewardExpressActivity(currentActivityClassName)
         val (screenW, screenH, _) = getCurrentDisplayMetrics()
@@ -707,12 +744,17 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 }
 
                 val rootRealAdActivity = realAdActivityActive || isCurrentActivityRealAdScreen(rootPkg)
+                val rootConfirmedAdContext = rootRealAdActivity ||
+                    embeddedAdSessionActive ||
+                    isEmbeddedAdSessionActive(rootPkg, nowElapsed)
                 val result = scanWindowTree(
                     root = root,
                     monitoredPackage = rootPkg,
                     isRealAdActivity = rootRealAdActivity,
+                    isPreConfirmedAdSession = rootConfirmedAdContext,
                     preferTopLeftCorner = preferTopLeftCorner,
-                    allowGooglePlayAdvanceFallback = rootRealAdActivity && !hasTappedGooglePlayAdvance,
+                    allowGooglePlayAdvanceFallback = rootPkg != AdDetectionRules.YOUTUBE_PACKAGE &&
+                        !hasTappedGooglePlayAdvance,
                     collectSocialSignals = currentSettings.autoSwipeSocialAdsEnabled &&
                         SocialAutoSwipeDetector.isSupportedSocialPackage(rootPkg),
                     collectAnnoyanceObservations = currentSettings.annoyanceKillerEnabled &&
@@ -722,6 +764,18 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 totalVisitedNodes += result.visitedNodes
                 if (result.hasExplicitAdTextOrId) {
                     hasExplicitAdTreeText = true
+                }
+                if (result.sawGooglePlayText) {
+                    sawGooglePlayText = true
+                }
+                if (result.sawGetItOnText) {
+                    sawGetItOnText = true
+                }
+                if (result.sawDownloadOrInstallCta) {
+                    sawDownloadOrInstallCta = true
+                }
+                if (result.sawTopCornerActionOrMute) {
+                    sawTopCornerActionOrMute = true
                 }
                 if (result.hasUnityPlayerSurface) {
                     hasUnityPlayerSurface = true
@@ -785,8 +839,24 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 )
             )
 
-            // If we returned to UnityPlayer normal gameplay without any ad text in tree, clear stale AdActivity state immediately
-            if (realAdActivityActive && hasUnityPlayerSurface && !hasExplicitAdTreeText) {
+            if (AdDetectionRules.evaluatePairedAdSignals(
+                    sawGooglePlay = sawGooglePlayText,
+                    sawGetItOn = sawGetItOnText,
+                    sawDownloadOrInstall = sawDownloadOrInstallCta,
+                    sawTopCornerActionOrMute = sawTopCornerActionOrMute
+                )
+            ) {
+                hasExplicitAdTreeText = true
+            }
+
+            if (hasExplicitAdTreeText) {
+                markEmbeddedAdSession(monitoredPackage, nowElapsed)
+                embeddedAdSessionActive = true
+            }
+
+            // If we returned to UnityPlayer normal gameplay without any ad text or active embedded ad session,
+            // clear stale AdActivity state immediately
+            if (realAdActivityActive && hasUnityPlayerSurface && !hasExplicitAdTreeText && !embeddedAdSessionActive) {
                 clearStaleAdState(newPackage = monitoredPackage)
                 realAdActivityActive = false
                 bestCandidate?.recycleNode(this)
@@ -807,7 +877,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 nowElapsed = nowElapsed
             )
 
-            val confirmedAdByTreeOrActivity = realAdActivityActive || hasExplicitAdTreeText
+            val confirmedAdByTreeOrActivity = realAdActivityActive || hasExplicitAdTreeText || embeddedAdSessionActive
             isAdScreenActive = confirmedAdByTreeOrActivity ||
                 (monitoredPackage == AdDetectionRules.YOUTUBE_PACKAGE && hasYouTubeAd)
             if (confirmedAdByTreeOrActivity) {
@@ -836,7 +906,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 )
 
                 if (decision is StageDecision.ExecuteTap) {
-                    if (explicitWinner.isGooglePlayAdvance && (!realAdActivityActive || hasTappedGooglePlayAdvance)) {
+                    if (explicitWinner.isGooglePlayAdvance && (!confirmedAdByTreeOrActivity || hasTappedGooglePlayAdvance)) {
                         return
                     }
                     dismissAdCurtainAndRestoreAudio(suppressForCurrentSession = true)
@@ -957,33 +1027,36 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 dismissAdCurtainAndRestoreAudio(clearSessionSuppression = true)
             }
 
-            // Do not run OpenCV/OCR fallback while browsing a normal TikTok/social feed without real AdActivity
+            // Do not run OpenCV/OCR fallback or probe while browsing a normal TikTok/social feed without real AdActivity
             val isNormalSocialFeedBrowse = SocialAutoSwipeDetector.isSupportedSocialPackage(monitoredPackage) &&
                 !confirmedAdByTreeOrActivity
 
-            // Strict Gate: Only run OpenCV directly on Confirmed AdActivity or explicit A11y ad text;
-            // on unconfirmed WebView/sparse containers (never on UnityPlayer gameplay), allow OCR text check only.
             if (!isNormalSocialFeedBrowse &&
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                shouldAttemptVisionFallback(
-                    monitoredPackage = monitoredPackage,
-                    isRealAdActivity = realAdActivityActive,
-                    hasExplicitAdTreeText = hasExplicitAdTreeText,
-                    hasUnityPlayerSurface = hasUnityPlayerSurface,
-                    hasRealWebView = hasRealWebView,
-                    visitedNodes = totalVisitedNodes,
-                    nowElapsed = nowElapsed
-                )
+                canAcquireVisionCapture(monitoredPackage)
             ) {
-                captureAndAnalyzeScreen(
-                    monitoredPackage = monitoredPackage,
-                    isRealAdActivity = realAdActivityActive,
-                    hasExplicitAdTreeText = hasExplicitAdTreeText,
-                    preferTopLeftCorner = preferTopLeftCorner,
-                    scanGeneration = visionGenerationId.get(),
-                    excludedRects = excludedCornerRects.toList()
-                )
-                return
+                if (confirmedAdByTreeOrActivity) {
+                    if (shouldAttemptConfirmedAdVisionScan(nowElapsed)) {
+                        captureAndAnalyzeScreen(
+                            monitoredPackage = monitoredPackage,
+                            isRealAdActivity = realAdActivityActive,
+                            isConfirmedEmbeddedAd = embeddedAdSessionActive || hasExplicitAdTreeText,
+                            hasExplicitAdTreeText = hasExplicitAdTreeText,
+                            preferTopLeftCorner = preferTopLeftCorner,
+                            scanGeneration = visionGenerationId.get(),
+                            excludedRects = excludedCornerRects.toList()
+                        )
+                        return
+                    }
+                } else if (nowElapsed - lastEmbeddedProbeStartedMs >= EMBEDDED_PROBE_INTERVAL_MS) {
+                    captureAndRunEmbeddedStripProbe(
+                        monitoredPackage = monitoredPackage,
+                        preferTopLeftCorner = preferTopLeftCorner,
+                        scanGeneration = visionGenerationId.get(),
+                        excludedRects = excludedCornerRects.toList()
+                    )
+                    return
+                }
             }
 
             if (!confirmedAdByTreeOrActivity && monitoredPackage != AdDetectionRules.YOUTUBE_PACKAGE) {
@@ -1008,38 +1081,25 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun shouldAttemptVisionFallback(
-        monitoredPackage: String,
-        isRealAdActivity: Boolean,
-        hasExplicitAdTreeText: Boolean,
-        hasUnityPlayerSurface: Boolean,
-        hasRealWebView: Boolean,
-        visitedNodes: Int,
-        nowElapsed: Long
-    ): Boolean {
+    private fun canAcquireVisionCapture(monitoredPackage: String): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
         if (monitoredPackage == AdDetectionRules.YOUTUBE_PACKAGE) return false
         if (AdDetectionRules.isStrictlyExcludedPackage(monitoredPackage)) return false
         if (monitoredPackage in repository.disabledPackages.value) return false
         if (!powerManager.isInteractive) return false
-        if (isVisionScanInFlight.get()) return false
+        return !isVisionScanInFlight.get()
+    }
+
+    private fun shouldAttemptConfirmedAdVisionScan(nowElapsed: Long): Boolean {
         if (multiStageStateMachine.remainingCooldownMs(nowElapsed) > 120L) return false
-
-        val confirmedAd = isRealAdActivity || hasExplicitAdTreeText
-        val cooldownMs = if (confirmedAd) VISION_FALLBACK_COOLDOWN_MS else UNCONFIRMED_OCR_COOLDOWN_MS
-        if (nowElapsed - lastVisionScanStartedMs < cooldownMs) return false
-
-        if (confirmedAd) return true
-
-        // On non-AdActivity screens: never inspect UnityPlayer gameplay surfaces without WebView/explicit ad text;
-        // check passive OCR only if an embedded WebView or sparse non-Unity window might be hiding an ad banner.
-        return hasRealWebView || (!hasUnityPlayerSurface && visitedNodes <= SPARSE_TREE_NODE_THRESHOLD)
+        return (nowElapsed - lastVisionScanStartedMs) >= VISION_FALLBACK_COOLDOWN_MS
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
     private fun captureAndAnalyzeScreen(
         monitoredPackage: String,
         isRealAdActivity: Boolean,
+        isConfirmedEmbeddedAd: Boolean,
         hasExplicitAdTreeText: Boolean,
         preferTopLeftCorner: Boolean,
         scanGeneration: Long,
@@ -1047,7 +1107,100 @@ class SkipFlowAccessibilityService : AccessibilityService() {
     ) {
         if (!isVisionScanInFlight.compareAndSet(false, true)) return
         lastVisionScanStartedMs = SystemClock.elapsedRealtime()
+        captureSoftwareScreenshotAndRun(
+            monitoredPackage = monitoredPackage,
+            isAdScreenForDebug = isRealAdActivity || isConfirmedEmbeddedAd || hasExplicitAdTreeText,
+            scanGeneration = scanGeneration
+        ) { softwareBitmap ->
+            analyzeSoftwareScreenshot(
+                softwareBitmap = softwareBitmap,
+                expectedPackage = monitoredPackage,
+                isRealAdActivity = isRealAdActivity,
+                isConfirmedEmbeddedAd = isConfirmedEmbeddedAd,
+                hasExplicitAdTreeText = hasExplicitAdTreeText,
+                preferTopLeftCorner = preferTopLeftCorner,
+                scanGeneration = scanGeneration,
+                excludedRects = excludedRects,
+                initialStripProbeResult = null
+            )
+        }
+    }
 
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun captureAndRunEmbeddedStripProbe(
+        monitoredPackage: String,
+        preferTopLeftCorner: Boolean,
+        scanGeneration: Long,
+        excludedRects: List<BoundsRect>
+    ) {
+        if (!isVisionScanInFlight.compareAndSet(false, true)) return
+        lastEmbeddedProbeStartedMs = SystemClock.elapsedRealtime()
+        captureSoftwareScreenshotAndRun(
+            monitoredPackage = monitoredPackage,
+            isAdScreenForDebug = false,
+            scanGeneration = scanGeneration
+        ) { softwareBitmap ->
+            if (!isStillValidForVisionTap(monitoredPackage, scanGeneration)) return@captureSoftwareScreenshotAndRun
+            val (screenW, screenH, _) = getCurrentDisplayMetrics()
+            val effectiveExcluded = excludedRects + repository.getFakeXTrapExclusionRects(
+                packageName = monitoredPackage,
+                activityName = currentActivityClassName,
+                screenWidth = screenW,
+                screenHeight = screenH
+            )
+            val probeResult = tesseractOcrEngine.probeTopBottomStripsForAd(
+                softwareScreenshot = softwareBitmap,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                excludedRects = effectiveExcluded
+            )
+            if (!isStillValidForVisionTap(monitoredPackage, scanGeneration)) return@captureSoftwareScreenshotAndRun
+
+            if (!probeResult.isAdDetected) {
+                clearEmbeddedAdSession()
+                isAdScreenActive = false
+                pushDebugOverlay(
+                    pkg = monitoredPackage,
+                    isAdScreen = false,
+                    screenshotStatus = "OK",
+                    detail = "فحص الشريط: لا يوجد إعلان"
+                )
+                return@captureSoftwareScreenshotAndRun
+            }
+
+            val detectedAtElapsed = SystemClock.elapsedRealtime()
+            markEmbeddedAdSession(monitoredPackage, detectedAtElapsed)
+            isAdScreenActive = true
+            lastVisionScanStartedMs = detectedAtElapsed
+            playStoreRedirectGuard.markActiveAdContext(monitoredPackage, detectedAtElapsed)
+            pushDebugOverlay(
+                pkg = monitoredPackage,
+                isAdScreen = true,
+                screenshotStatus = "OK",
+                detail = "رصد: ${probeResult.matchedMarker ?: "إعلان"}"
+            )
+
+            analyzeSoftwareScreenshot(
+                softwareBitmap = softwareBitmap,
+                expectedPackage = monitoredPackage,
+                isRealAdActivity = false,
+                isConfirmedEmbeddedAd = true,
+                hasExplicitAdTreeText = false,
+                preferTopLeftCorner = preferTopLeftCorner,
+                scanGeneration = scanGeneration,
+                excludedRects = excludedRects,
+                initialStripProbeResult = probeResult
+            )
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun captureSoftwareScreenshotAndRun(
+        monitoredPackage: String,
+        isAdScreenForDebug: Boolean,
+        scanGeneration: Long,
+        onBitmapReady: suspend (Bitmap) -> Unit
+    ) {
         adCurtainOverlayManager.hideTemporarilyForCapture {
             if (!isStillValidForVisionTap(monitoredPackage, scanGeneration)) {
                 adCurtainOverlayManager.restoreAfterCapture()
@@ -1083,7 +1236,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                                 lastScreenshotStatus = "Fail(copy)"
                                 pushDebugOverlay(
                                     pkg = monitoredPackage,
-                                    isAdScreen = isRealAdActivity || hasExplicitAdTreeText,
+                                    isAdScreen = isAdScreenForDebug,
                                     screenshotStatus = lastScreenshotStatus,
                                     detail = "فشل نسخ HardwareBitmap"
                                 )
@@ -1094,15 +1247,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                             lastScreenshotStatus = "OK"
                             serviceScope.launch(Dispatchers.Default) {
                                 try {
-                                    analyzeSoftwareScreenshot(
-                                        softwareBitmap = softwareBitmap,
-                                        expectedPackage = monitoredPackage,
-                                        isRealAdActivity = isRealAdActivity,
-                                        hasExplicitAdTreeText = hasExplicitAdTreeText,
-                                        preferTopLeftCorner = preferTopLeftCorner,
-                                        scanGeneration = scanGeneration,
-                                        excludedRects = excludedRects
-                                    )
+                                    onBitmapReady(softwareBitmap)
                                 } finally {
                                     softwareBitmap.recycle()
                                     isVisionScanInFlight.set(false)
@@ -1115,7 +1260,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                             lastScreenshotStatus = "Fail($errorCode)"
                             pushDebugOverlay(
                                 pkg = monitoredPackage,
-                                isAdScreen = isRealAdActivity || hasExplicitAdTreeText,
+                                isAdScreen = isAdScreenForDebug,
                                 screenshotStatus = lastScreenshotStatus,
                                 detail = if (errorCode == 6) "شاشة محمية SECURE" else "خطأ لقطة ($errorCode)"
                             )
@@ -1135,21 +1280,25 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         softwareBitmap: Bitmap,
         expectedPackage: String,
         isRealAdActivity: Boolean,
+        isConfirmedEmbeddedAd: Boolean,
         hasExplicitAdTreeText: Boolean,
         preferTopLeftCorner: Boolean,
         scanGeneration: Long,
-        excludedRects: List<BoundsRect>
+        excludedRects: List<BoundsRect>,
+        initialStripProbeResult: StripAdProbeResult? = null
     ) {
         if (!isStillValidForVisionTap(expectedPackage, scanGeneration)) return
 
         val (screenW, screenH, density) = getCurrentDisplayMetrics()
-        val confirmedBeforeOcr = isRealAdActivity || hasExplicitAdTreeText
+        val confirmedBeforeOcr = isRealAdActivity || hasExplicitAdTreeText || isConfirmedEmbeddedAd
+        val useLowAdActivityThreshold = isRealAdActivity || isConfirmedEmbeddedAd
         var targetBounds: BoundsRect? = null
         var targetType: AdTargetType = AdTargetType.GAME_AD_ICON
         var detectedMethod: SkipDetectionMethod = SkipDetectionMethod.OPENCV
         var detectedDetail = "ليست شاشة إعلان"
         var detectedAsAd = confirmedBeforeOcr
         var ocvMaxScore = 0.0
+        var sawFreshAdContextInScreenshot = hasExplicitAdTreeText || (initialStripProbeResult?.isAdDetected == true)
 
         var effectiveExcludedRects = excludedRects + repository.getFakeXTrapExclusionRects(
             packageName = expectedPackage,
@@ -1157,14 +1306,21 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             screenWidth = screenW,
             screenHeight = screenH
         )
-        var fallbackGooglePlayAdvanceBounds: BoundsRect? = null
-        var fallbackGooglePlayAdvanceLabel: String? = null
+        if (initialStripProbeResult?.storeExclusionRects?.isNotEmpty() == true) {
+            effectiveExcludedRects = effectiveExcludedRects + initialStripProbeResult.storeExclusionRects
+        }
+        var fallbackGooglePlayAdvanceBounds: BoundsRect? = initialStripProbeResult
+            ?.takeIf { it.hasGooglePlayAdvance }
+            ?.googlePlayAdvanceBounds
+        var fallbackGooglePlayAdvanceLabel: String? = initialStripProbeResult
+            ?.takeIf { it.hasGooglePlayAdvance }
+            ?.matchedMarker
         var rawChevronHit: VisualIconDetection? = null
         val discoveredGooglePlayRects = mutableListOf<BoundsRect>()
         var isGooglePlayAdvanceVisionTap = false
 
         // 1. Strict Gate: ONLY run OpenCV & Corner OCR upfront when screen is
-        //    either a confirmed AdActivity (`>= 0.68`) OR actively displaying explicit ad text (`>= 0.78`).
+        //    a confirmed AdActivity, confirmed embedded ad, or actively displaying explicit ad text.
         if (confirmedBeforeOcr) {
             var ocvSummary = openCvAdIconDetector.detectCornerCloseIcon(
                 softwareScreenshot = softwareBitmap,
@@ -1172,7 +1328,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 screenHeight = screenH,
                 density = density,
                 excludedRects = effectiveExcludedRects,
-                isConfirmedAdActivity = isRealAdActivity
+                isConfirmedAdActivity = useLowAdActivityThreshold
             )
             ocvMaxScore = ocvSummary.maxScore
 
@@ -1203,7 +1359,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                             screenHeight = screenH,
                             density = density,
                             excludedRects = effectiveExcludedRects,
-                            isConfirmedAdActivity = isRealAdActivity
+                            isConfirmedAdActivity = useLowAdActivityThreshold
                         )
                     }
                 }
@@ -1246,8 +1402,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         }
 
         // 2. Full-Screen Tesseract OCR (`ara+eng`):
-        //    If not a confirmed AdActivity, ONLY verify explicit ad context ("إعلان", "اعرف المزيد", "Sponsored", "Install", "Learn More")
-        //    before running OpenCV or tapping anything.
+        //    If not confirmed yet, verify explicit ad context before running OpenCV or tapping anything.
         if (targetBounds == null) {
             val ocrResult = tesseractOcrEngine.recognizeAdControls(
                 softwareScreenshot = softwareBitmap,
@@ -1262,6 +1417,9 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 fallbackGooglePlayAdvanceLabel = ocrResult.googlePlayAdvanceKeyword
             }
             val combinedExcludedRects = effectiveExcludedRects + ocrResult.storeExclusionRects
+            if (ocrResult.observedExplicitAdTextInOcr) {
+                sawFreshAdContextInScreenshot = true
+            }
             if (ocrResult.hasAdContext) {
                 detectedAsAd = true
                 playStoreRedirectGuard.markActiveAdContext(expectedPackage, SystemClock.elapsedRealtime())
@@ -1309,9 +1467,9 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                         detectedDetail = String.format(Locale.US, "OCV=%.2f | بلا زر", ocvMaxScore)
                     }
                 }
-            } else if (isRealAdActivity && !hasTappedGooglePlayAdvance) {
-                // Fallback INSIDE confirmed Ad Activities ONLY: if no standard X/Skip exists,
-                // allow tapping top-corner "Google Play >>" or ">| Google Play" ONCE per ad session.
+            } else if ((isRealAdActivity || confirmedBeforeOcr || detectedAsAd) && !hasTappedGooglePlayAdvance) {
+                // Fallback INSIDE confirmed Ad Activities or verified embedded ads ONLY:
+                // if no standard X/Skip exists, allow tapping top-corner "Google Play >>" or ">| Google Play" ONCE per ad session.
                 val ocrAdvanceBounds = fallbackGooglePlayAdvanceBounds
                 val ocvChevronOverPlay = rawChevronHit?.takeIf { chevron ->
                     chevron.centerY <= screenH * 0.34f &&
@@ -1342,6 +1500,37 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             } else {
                 detectedDetail = "ليست شاشة إعلان"
             }
+        }
+
+        // Keep embedded ad state strictly scoped to active ads: if a previously probe-confirmed
+        // embedded ad shows no button and no ad text, re-check the top/bottom strips before trusting it.
+        if (!isRealAdActivity && isConfirmedEmbeddedAd && !sawFreshAdContextInScreenshot && targetBounds == null) {
+            val revalidateProbe = tesseractOcrEngine.probeTopBottomStripsForAd(
+                softwareScreenshot = softwareBitmap,
+                screenWidth = screenW,
+                screenHeight = screenH,
+                excludedRects = effectiveExcludedRects
+            )
+            if (revalidateProbe.isAdDetected) {
+                sawFreshAdContextInScreenshot = true
+                if (revalidateProbe.hasGooglePlayAdvance &&
+                    revalidateProbe.googlePlayAdvanceBounds != null &&
+                    !hasTappedGooglePlayAdvance
+                ) {
+                    targetBounds = revalidateProbe.googlePlayAdvanceBounds
+                    targetType = AdTargetType.GAME_AD_SKIP
+                    detectedMethod = SkipDetectionMethod.OCR
+                    detectedDetail = "StripOCR PlayAdvance: ${revalidateProbe.matchedMarker ?: "Google Play >>"}"
+                    isGooglePlayAdvanceVisionTap = true
+                }
+            } else {
+                clearEmbeddedAdSession()
+                hasTappedGooglePlayAdvance = false
+                isAdScreenActive = false
+                detectedAsAd = false
+            }
+        } else if (!isRealAdActivity && (sawFreshAdContextInScreenshot || targetBounds != null)) {
+            markEmbeddedAdSession(expectedPackage, SystemClock.elapsedRealtime())
         }
 
         // Strict Verification Gate: if neither confirmed AdActivity nor explicit ad text exists, NEVER tap anything.
@@ -1387,7 +1576,10 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             )
             if (decision is StageDecision.ExecuteTap) {
                 if (isGooglePlayAdvanceVisionTap &&
-                    (hasTappedGooglePlayAdvance || !isCurrentActivityRealAdScreen(expectedPackage))
+                    (hasTappedGooglePlayAdvance ||
+                        (!isCurrentActivityRealAdScreen(expectedPackage) &&
+                            !isEmbeddedAdSessionActive(expectedPackage, nowMs) &&
+                            !hasExplicitAdTreeText))
                 ) {
                     return@withContext
                 }
@@ -1546,6 +1738,10 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         val bestCandidate: CandidateMatch?,
         val hasYouTubeAdIndicator: Boolean,
         val hasExplicitAdTextOrId: Boolean,
+        val sawGooglePlayText: Boolean,
+        val sawGetItOnText: Boolean,
+        val sawDownloadOrInstallCta: Boolean,
+        val sawTopCornerActionOrMute: Boolean,
         val hasUnityPlayerSurface: Boolean,
         val hasRealWebView: Boolean,
         val hasCountdownIndicator: Boolean,
@@ -1566,6 +1762,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo,
         monitoredPackage: String,
         isRealAdActivity: Boolean,
+        isPreConfirmedAdSession: Boolean = isRealAdActivity,
         preferTopLeftCorner: Boolean,
         allowGooglePlayAdvanceFallback: Boolean = false,
         collectSocialSignals: Boolean = false,
@@ -1580,6 +1777,10 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         var visitedNodes = 0
         var hasYouTubeAd = false
         var hasExplicitAdTextOrId = false
+        var sawGooglePlayText = false
+        var sawGetItOnText = false
+        var sawDownloadOrInstallCta = false
+        var sawTopCornerActionOrMute = false
         var hasUnityPlayerSurface = rootClass?.contains("UnityPlayer", ignoreCase = true) == true
         var hasRealWebView = rootIsWebView
         var hasCountdownIndicator = false
@@ -1602,6 +1803,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         val tempRect = Rect()
         val isYouTube = monitoredPackage == AdDetectionRules.YOUTUBE_PACKAGE
         val maxTopAdvanceY = (screenH * 0.34f).toInt()
+        val maxTopSignalY = (screenH * 0.26f).toInt()
 
         while (queue.isNotEmpty() && visitedNodes < MAX_SCAN_NODES) {
             val (node, depth, insideWebView) = queue.removeFirst()
@@ -1671,11 +1873,37 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 }
 
                 if (visible) {
-                    if (!isYouTube &&
-                        (AdDetectionRules.hasExplicitAdContextText(text, desc) ||
-                            AdDetectionRules.isExplicitAdSdkViewId(viewId))
-                    ) {
-                        hasExplicitAdTextOrId = true
+                    if (!isYouTube) {
+                        if (AdDetectionRules.hasExplicitAdContextText(text, desc) ||
+                            AdDetectionRules.isExplicitAdSdkViewId(viewId)
+                        ) {
+                            hasExplicitAdTextOrId = true
+                        }
+                        if (!sawGooglePlayText && AdDetectionRules.isGooglePlayKeyword(viewId, text, desc)) {
+                            sawGooglePlayText = true
+                        }
+                        if (!sawGetItOnText &&
+                            (AdDetectionRules.isGetItOnBadgeText(text) || AdDetectionRules.isGetItOnBadgeText(desc))
+                        ) {
+                            sawGetItOnText = true
+                        }
+                        if (!sawDownloadOrInstallCta &&
+                            (AdDetectionRules.isDownloadOrInstallCtaText(text) || AdDetectionRules.isDownloadOrInstallCtaText(desc))
+                        ) {
+                            sawDownloadOrInstallCta = true
+                        }
+                        if (!sawTopCornerActionOrMute &&
+                            AdDetectionRules.isTopCornerActionOrMuteSignal(viewId, text, desc)
+                        ) {
+                            node.getBoundsInScreen(tempRect)
+                            val b = BoundsRect(tempRect.left, tempRect.top, tempRect.right, tempRect.bottom)
+                            if (!b.isEmpty &&
+                                b.centerY in 0..maxTopSignalY &&
+                                (b.centerX <= screenW * 0.30f || b.centerX >= screenW * 0.70f)
+                            ) {
+                                sawTopCornerActionOrMute = true
+                            }
+                        }
                     }
 
                     if (isRealAdActivity && !hasCountdownIndicator) {
@@ -1940,7 +2168,18 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             }
         }
 
-        val adContextVerified = isRealAdActivity || hasExplicitAdTextOrId
+        if (!isYouTube &&
+            AdDetectionRules.evaluatePairedAdSignals(
+                sawGooglePlay = sawGooglePlayText,
+                sawGetItOn = sawGetItOnText,
+                sawDownloadOrInstall = sawDownloadOrInstallCta,
+                sawTopCornerActionOrMute = sawTopCornerActionOrMute
+            )
+        ) {
+            hasExplicitAdTextOrId = true
+        }
+
+        val adContextVerified = isRealAdActivity || hasExplicitAdTextOrId || isPreConfirmedAdSession
         var chosenCandidate: CandidateMatch? = explicitBestCandidate
         if (chosenCandidate == null && adContextVerified) {
             chosenCandidate = contextGatedBestCandidate
@@ -1970,7 +2209,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
 
         if (chosenCandidate == null &&
             allowGooglePlayAdvanceFallback &&
-            isRealAdActivity &&
+            adContextVerified &&
             googlePlayAdvanceCandidate != null
         ) {
             chosenCandidate = googlePlayAdvanceCandidate
@@ -2002,6 +2241,10 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             bestCandidate = chosenCandidate,
             hasYouTubeAdIndicator = hasYouTubeAd,
             hasExplicitAdTextOrId = hasExplicitAdTextOrId,
+            sawGooglePlayText = sawGooglePlayText,
+            sawGetItOnText = sawGetItOnText,
+            sawDownloadOrInstallCta = sawDownloadOrInstallCta,
+            sawTopCornerActionOrMute = sawTopCornerActionOrMute,
             hasUnityPlayerSurface = hasUnityPlayerSurface,
             hasRealWebView = hasRealWebView,
             hasCountdownIndicator = hasCountdownIndicator,
@@ -2181,10 +2424,12 @@ class SkipFlowAccessibilityService : AccessibilityService() {
             else -> findVisibleStoreOrChooserWindowPackage() ?: return false
         }
 
-        // Refresh active-ad window if current activity is still a confirmed Ad Activity right as
+        // Refresh active-ad window if current screen is still a confirmed Ad Activity or active embedded ad right as
         // an in-app Play Store overlay bottom-sheet or chooser slides on top.
         val trackedPkg = currentActivityPackage
-        if (trackedPkg != null && isCurrentActivityRealAdScreen(trackedPkg)) {
+        if (trackedPkg != null &&
+            (isCurrentActivityRealAdScreen(trackedPkg) || isEmbeddedAdSessionActive(trackedPkg, nowElapsed))
+        ) {
             playStoreRedirectGuard.markActiveAdContext(trackedPkg, nowElapsed)
         }
 
@@ -2219,6 +2464,7 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         val savedAdPkg = currentActivityPackage ?: activeMonitoredPackage
         val savedAdCls = currentActivityClassName
         val savedGooglePlayAdvance = hasTappedGooglePlayAdvance
+        val savedEmbeddedAd = savedAdPkg != null && isEmbeddedAdSessionActive(savedAdPkg, nowElapsed)
         preRedirectAdPackage = savedAdPkg
         preRedirectAdActivityClass = savedAdCls
         preRedirectHadGooglePlayAdvance = savedGooglePlayAdvance
@@ -2244,7 +2490,10 @@ class SkipFlowAccessibilityService : AccessibilityService() {
                 currentActivityPackage = savedAdPkg
                 currentActivityClassName = savedAdCls
                 hasTappedGooglePlayAdvance = savedGooglePlayAdvance
-                isAdScreenActive = AdDetectionRules.isRealAdActivity(savedAdCls)
+                if (savedEmbeddedAd) {
+                    markEmbeddedAdSession(savedAdPkg, SystemClock.elapsedRealtime())
+                }
+                isAdScreenActive = AdDetectionRules.isRealAdActivity(savedAdCls) || savedEmbeddedAd
                 activeMonitoredPackage = savedAdPkg
                 _currentActivePackage.value = savedAdPkg
             }
@@ -3135,8 +3384,8 @@ class SkipFlowAccessibilityService : AccessibilityService() {
         private const val POLLING_MIN_SCAN_GAP_MS = 380L
         private const val TT_EXPRESS_POLL_GAP_MS = 320L
         private const val VISION_FALLBACK_COOLDOWN_MS = 800L
-        private const val UNCONFIRMED_OCR_COOLDOWN_MS = 1_800L
-        private const val SPARSE_TREE_NODE_THRESHOLD = 25
+        private const val EMBEDDED_PROBE_INTERVAL_MS = 3_000L
+        private const val EMBEDDED_AD_SESSION_TTL_MS = 8_000L
         private const val TOAST_COOLDOWN_MS = 2_400L
         private const val BOUNCE_BACK_SETTLE_DELAY_MS = 400L
         private const val POST_BOUNCE_RESUME_DELAY_MS = 350L

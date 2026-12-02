@@ -18,10 +18,19 @@ data class OcrAdScanResult(
     val actionTargetBounds: BoundsRect?,
     val matchedKeyword: String?,
     val hasAdContext: Boolean,
+    val observedExplicitAdTextInOcr: Boolean = false,
     val storeExclusionRects: List<BoundsRect> = emptyList(),
     val googlePlayRects: List<BoundsRect> = emptyList(),
     val googlePlayAdvanceBounds: BoundsRect? = null,
     val googlePlayAdvanceKeyword: String? = null
+)
+
+data class StripAdProbeResult(
+    val isAdDetected: Boolean,
+    val matchedMarker: String? = null,
+    val hasGooglePlayAdvance: Boolean = false,
+    val googlePlayAdvanceBounds: BoundsRect? = null,
+    val storeExclusionRects: List<BoundsRect> = emptyList()
 )
 
 /**
@@ -209,15 +218,37 @@ object OcrAdTextMatcher {
         val combinedExcludedRects = excludedRects + storeExclusionRects
 
         var hasAdContext = isRealAdActivity
+        var observedExplicitAdTextInOcr = false
+        var sawGooglePlayText = false
+        var sawGetItOnText = false
+        var sawDownloadOrInstall = false
+        var sawTopCornerActionOrMute = false
         var bestHighPriority: Pair<OcrObservation, String>? = null
         var bestContextual: Pair<OcrObservation, String>? = null
+        val topCornerYThreshold = (screenHeight * 0.24f).toInt()
 
         for (obs in observations) {
             if (obs.confidence in 1f..34f) continue
-            val norm = AdDetectionRules.normalizeText(obs.text, maxLength = 72) ?: continue
+            val norm = AdDetectionRules.normalizeText(obs.text, maxLength = 96) ?: continue
 
-            if (!hasAdContext && isAdContextText(norm)) {
+            if (isAdContextText(norm) || AdDetectionRules.isGooglePlayAdvancePill(norm, null)) {
                 hasAdContext = true
+                observedExplicitAdTextInOcr = true
+            }
+            if (AdDetectionRules.isGooglePlayKeyword(null, norm, null)) {
+                sawGooglePlayText = true
+            }
+            if (AdDetectionRules.isGetItOnBadgeText(norm)) {
+                sawGetItOnText = true
+            }
+            if (AdDetectionRules.isDownloadOrInstallCtaText(norm)) {
+                sawDownloadOrInstall = true
+            }
+            if (obs.bounds.centerY in 0..topCornerYThreshold &&
+                (obs.bounds.centerX <= screenWidth * 0.30f || obs.bounds.centerX >= screenWidth * 0.70f) &&
+                AdDetectionRules.isTopCornerActionOrMuteSignal(null, norm, null)
+            ) {
+                sawTopCornerActionOrMute = true
             }
 
             if (AdDetectionRules.isCountdownText(norm)) continue
@@ -245,11 +276,22 @@ object OcrAdTextMatcher {
             }
         }
 
+        if (AdDetectionRules.evaluatePairedAdSignals(
+                sawGooglePlay = sawGooglePlayText,
+                sawGetItOn = sawGetItOnText,
+                sawDownloadOrInstall = sawDownloadOrInstall,
+                sawTopCornerActionOrMute = sawTopCornerActionOrMute
+            )
+        ) {
+            hasAdContext = true
+            observedExplicitAdTextInOcr = true
+        }
+
         // Strict verification: never trigger ANY OCR tap unless the screen is a confirmed AdActivity
         // or actively displays explicit ad text.
         val winner = if (hasAdContext) (bestHighPriority ?: bestContextual) else null
         val playRects = findGooglePlayPillRects(observations)
-        val playAdvance = if (isRealAdActivity && winner == null) {
+        val playAdvance = if (hasAdContext && winner == null) {
             findGooglePlayAdvanceTarget(observations, screenWidth, screenHeight, excludedRects)
         } else {
             null
@@ -258,6 +300,7 @@ object OcrAdTextMatcher {
             actionTargetBounds = winner?.first?.bounds,
             matchedKeyword = winner?.second,
             hasAdContext = hasAdContext,
+            observedExplicitAdTextInOcr = observedExplicitAdTextInOcr,
             storeExclusionRects = storeExclusionRects,
             googlePlayRects = playRects,
             googlePlayAdvanceBounds = playAdvance?.first,
@@ -331,8 +374,93 @@ object OcrAdTextMatcher {
         )
     }
 
+    fun evaluateStripProbeObservations(
+        topObservations: List<OcrObservation>,
+        bottomObservations: List<OcrObservation>,
+        screenWidth: Int,
+        screenHeight: Int,
+        excludedRects: List<BoundsRect> = emptyList()
+    ): StripAdProbeResult {
+        if ((topObservations.isEmpty() && bottomObservations.isEmpty()) ||
+            screenWidth <= 0 || screenHeight <= 0
+        ) {
+            return StripAdProbeResult(isAdDetected = false)
+        }
+
+        val allObservations = topObservations + bottomObservations
+        val storeExclusionRects = findStoreRedirectExclusionRects(allObservations)
+        val playAdvance = findGooglePlayAdvanceTarget(
+            observations = topObservations,
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            nonStoreExcludedRects = excludedRects
+        )
+
+        var directMarker: String? = null
+        var sawGooglePlay = false
+        var sawGetItOn = false
+        var sawDownloadOrInstall = false
+        var sawTopCornerActionOrMute = false
+
+        for (obs in allObservations) {
+            if (obs.confidence in 1f..28f) continue
+            val norm = AdDetectionRules.normalizeText(obs.text, maxLength = 96) ?: continue
+
+            if (directMarker == null) {
+                directMarker = AdDetectionRules.isUnmistakableStripAdText(norm)
+            }
+            if (AdDetectionRules.isGooglePlayKeyword(null, norm, null)) {
+                sawGooglePlay = true
+            }
+            if (AdDetectionRules.isGetItOnBadgeText(norm)) {
+                sawGetItOn = true
+            }
+            if (AdDetectionRules.isDownloadOrInstallCtaText(norm)) {
+                sawDownloadOrInstall = true
+            }
+        }
+
+        for (obs in topObservations) {
+            if (obs.confidence in 1f..28f) continue
+            val norm = AdDetectionRules.normalizeText(obs.text, maxLength = 40) ?: continue
+            val inCornerBand = obs.bounds.centerX <= screenWidth * 0.30f || obs.bounds.centerX >= screenWidth * 0.70f
+            if ((inCornerBand || norm.contains("mute") || norm.contains("كتم")) &&
+                AdDetectionRules.isTopCornerActionOrMuteSignal(null, norm, null)
+            ) {
+                sawTopCornerActionOrMute = true
+                break
+            }
+        }
+
+        val pairedConfirmed = AdDetectionRules.evaluatePairedAdSignals(
+            sawGooglePlay = sawGooglePlay,
+            sawGetItOn = sawGetItOn,
+            sawDownloadOrInstall = sawDownloadOrInstall,
+            sawTopCornerActionOrMute = sawTopCornerActionOrMute
+        )
+
+        val resolvedMarker = when {
+            playAdvance != null -> playAdvance.second
+            sawDownloadOrInstall && sawGooglePlay -> "تنزيل + Google Play"
+            sawGetItOn && sawGooglePlay -> "GET IT ON Google Play"
+            directMarker != null -> directMarker
+            pairedConfirmed -> if (sawDownloadOrInstall) "تنزيل + زاوية" else "Google Play + زاوية"
+            else -> null
+        }
+
+        val isDetected = playAdvance != null || directMarker != null || pairedConfirmed
+        return StripAdProbeResult(
+            isAdDetected = isDetected,
+            matchedMarker = resolvedMarker,
+            hasGooglePlayAdvance = playAdvance != null,
+            googlePlayAdvanceBounds = playAdvance?.first,
+            storeExclusionRects = storeExclusionRects
+        )
+    }
+
     private fun isAdContextText(normalized: String): Boolean {
-        return adContextKeywords.any { normalized.contains(it, ignoreCase = true) }
+        return adContextKeywords.any { normalized.contains(it, ignoreCase = true) } ||
+            AdDetectionRules.isUnmistakableStripAdText(normalized) != null
     }
 
     private fun isPlausibleButtonBox(
@@ -534,6 +662,118 @@ class TesseractOcrEngine(
         )
     }
 
+    /**
+     * Lightweight Top-14% and Bottom-16% OCR probe used every 3000ms on non-excluded games when
+     * `isAdScreen == false` to detect embedded/WebView game ads (e.g., `"Google Play >>"`,
+     * `"GET IT ON Google Play"`, `"تنزيل"` + `"Google Play"`, `"إعلان"`, `"Sponsored"`).
+     */
+    suspend fun probeTopBottomStripsForAd(
+        softwareScreenshot: Bitmap,
+        screenWidth: Int,
+        screenHeight: Int,
+        excludedRects: List<BoundsRect> = emptyList()
+    ): StripAdProbeResult = tessMutex.withLock {
+        if (softwareScreenshot.isRecycled || softwareScreenshot.width <= 0 || softwareScreenshot.height <= 0) {
+            return@withLock StripAdProbeResult(isAdDetected = false)
+        }
+        val ready = ensureInitializedLocked()
+        if (!ready) {
+            return@withLock StripAdProbeResult(isAdDetected = false)
+        }
+        val api = tessApi ?: return@withLock StripAdProbeResult(isAdDetected = false)
+
+        val bmpW = softwareScreenshot.width
+        val bmpH = softwareScreenshot.height
+        val (effectiveScreenW, effectiveScreenH) = DisplayGeometry.alignScreenToBitmap(
+            screenWidth = screenWidth,
+            screenHeight = screenHeight,
+            bitmapWidth = bmpW,
+            bitmapHeight = bmpH
+        )
+        val bmpToScreenX = effectiveScreenW.toFloat() / bmpW.toFloat()
+        val bmpToScreenY = effectiveScreenH.toFloat() / bmpH.toFloat()
+
+        val topStripH = (bmpH * TOP_PROBE_STRIP_HEIGHT_RATIO).toInt().coerceIn(32, bmpH)
+        val bottomStripH = (bmpH * BOTTOM_PROBE_STRIP_HEIGHT_RATIO).toInt().coerceIn(32, bmpH)
+        val bottomCropY = (bmpH - bottomStripH).coerceAtLeast(0)
+
+        val topObservations = runStripOcrPass(
+            api = api,
+            sourceBitmap = softwareScreenshot,
+            cropX = 0,
+            cropY = 0,
+            cropW = bmpW,
+            cropH = topStripH,
+            bmpToScreenX = bmpToScreenX,
+            bmpToScreenY = bmpToScreenY
+        )
+
+        val bottomObservations = runStripOcrPass(
+            api = api,
+            sourceBitmap = softwareScreenshot,
+            cropX = 0,
+            cropY = bottomCropY,
+            cropW = bmpW,
+            cropH = bottomStripH,
+            bmpToScreenX = bmpToScreenX,
+            bmpToScreenY = bmpToScreenY
+        )
+
+        return@withLock OcrAdTextMatcher.evaluateStripProbeObservations(
+            topObservations = topObservations,
+            bottomObservations = bottomObservations,
+            screenWidth = effectiveScreenW,
+            screenHeight = effectiveScreenH,
+            excludedRects = excludedRects
+        )
+    }
+
+    private fun runStripOcrPass(
+        api: TessBaseAPI,
+        sourceBitmap: Bitmap,
+        cropX: Int,
+        cropY: Int,
+        cropW: Int,
+        cropH: Int,
+        bmpToScreenX: Float,
+        bmpToScreenY: Float
+    ): List<OcrObservation> {
+        var cropped: Bitmap? = null
+        var scaled: Bitmap? = null
+        return try {
+            cropped = Bitmap.createBitmap(sourceBitmap, cropX, cropY, cropW, cropH)
+            val factor = when {
+                cropH < 180 && cropW * 1.5f <= MAX_STRIP_PROBE_WIDTH -> 1.5f
+                cropW > MAX_STRIP_PROBE_WIDTH -> MAX_STRIP_PROBE_WIDTH.toFloat() / cropW.toFloat()
+                else -> 1f
+            }
+            val ocrBitmap = if (kotlin.math.abs(factor - 1f) > 0.05f) {
+                Bitmap.createScaledBitmap(
+                    cropped,
+                    (cropW * factor).toInt().coerceAtLeast(1),
+                    (cropH * factor).toInt().coerceAtLeast(1),
+                    true
+                ).also { scaled = it }
+            } else {
+                cropped
+            }
+
+            runOcrPass(
+                api = api,
+                bitmap = ocrBitmap,
+                offsetX = cropX * bmpToScreenX,
+                offsetY = cropY * bmpToScreenY,
+                scaleX = bmpToScreenX / factor,
+                scaleY = bmpToScreenY / factor
+            )
+        } catch (_: Throwable) {
+            emptyList()
+        } finally {
+            scaled?.recycle()
+            cropped?.recycle()
+        }
+    }
+
     private fun runOcrPass(
         api: TessBaseAPI,
         bitmap: Bitmap,
@@ -631,6 +871,9 @@ class TesseractOcrEngine(
     }
 
     companion object {
+        const val TOP_PROBE_STRIP_HEIGHT_RATIO = 0.14f
+        const val BOTTOM_PROBE_STRIP_HEIGHT_RATIO = 0.16f
+        private const val MAX_STRIP_PROBE_WIDTH = 1440
         private const val OCR_LANGUAGES = "ara+eng"
         private const val MAX_OCR_LONG_SIDE = 1680
         private const val MAX_OCR_ITEMS = 120

@@ -2,6 +2,7 @@ package com.max.skipflow
 
 import com.max.skipflow.data.KeyValueStorage
 import com.max.skipflow.data.RemoteRulesConfig
+import com.max.skipflow.data.RemoteRulesMerger
 import com.max.skipflow.data.RemoteRulesParser
 import com.max.skipflow.data.SkipFlowRepository
 import com.max.skipflow.engine.AdDetectionRules
@@ -224,5 +225,37 @@ class Phase3FeaturesTest {
         // Rules sync timestamp
         reloaded.recordRulesSynced(nowMs + 5_000L)
         assertEquals(nowMs + 5_000L, reloaded.lastRulesSyncEpochMs.value)
+    }
+
+    @Test
+    fun `remote rules merger preserves hardcoded activities and skip texts even when partial or empty`() {
+        // Partial remote JSON missing skipTexts and excludedPackages, plus forbidden unityplayer & youtube
+        val partialRemote = RemoteRulesParser.parse(
+            """
+            {
+              "version": 7,
+              "adActivities": ["ExtraRemotePromoOverlay", "com.unity3d.player.UnityPlayerActivity"],
+              "excludedPackages": ["com.google.android.youtube"]
+            }
+            """.trimIndent()
+        )
+        assertNotNull(partialRemote)
+
+        val merged = RemoteRulesMerger.mergeWithBaseline(partialRemote)
+        assertEquals(7, merged.version)
+        assertTrue(merged.adActivities.any { it == "ExtraRemotePromoOverlay" })
+        assertTrue(AdDetectionRules.AD_ACTIVITY_KEYWORDS.all { baselineKw ->
+            merged.adActivities.any { it.equals(baselineKw, ignoreCase = true) }
+        })
+        assertTrue(AdDetectionRules.BASELINE_SKIP_TEXTS.all { skipKw ->
+            merged.skipTexts.any { it.equals(skipKw, ignoreCase = true) }
+        })
+        assertFalse(merged.adActivities.any { it.contains("unityplayer", ignoreCase = true) })
+        assertFalse(merged.excludedPackages.any { it.equals(AdDetectionRules.YOUTUBE_PACKAGE, ignoreCase = true) })
+
+        // Null / failed remote fetch falls back cleanly to complete baseline
+        val fallback = RemoteRulesMerger.mergeWithBaseline(null)
+        assertTrue(fallback.adActivities.size >= AdDetectionRules.AD_ACTIVITY_KEYWORDS.size)
+        assertTrue(fallback.skipTexts.size >= AdDetectionRules.BASELINE_SKIP_TEXTS.size)
     }
 }

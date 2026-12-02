@@ -226,6 +226,64 @@ object RemoteRulesParser {
     }
 }
 
+object RemoteRulesMerger {
+
+    fun hardcodedBaselineConfig(): RemoteRulesConfig {
+        return RemoteRulesConfig(
+            version = 1,
+            adActivities = AdDetectionRules.AD_ACTIVITY_KEYWORDS,
+            skipTexts = AdDetectionRules.BASELINE_SKIP_TEXTS,
+            excludedPackages = AdDetectionRules.BASELINE_EXCLUDED_PACKAGES
+        )
+    }
+
+    /**
+     * Merges a fetched/cached [RemoteRulesConfig] with [baseline] (bundled + hardcoded defaults)
+     * so missing keys, empty arrays, or partial remote files never overwrite or drop built-in rules.
+     */
+    fun mergeWithBaseline(
+        remote: RemoteRulesConfig?,
+        baseline: RemoteRulesConfig = hardcodedBaselineConfig()
+    ): RemoteRulesConfig {
+        val hardcoded = hardcodedBaselineConfig()
+        val effectiveBaseAdActivities = (hardcoded.adActivities + baseline.adActivities)
+            .mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() && !s.lowercase().contains("unityplayer") } }
+            .distinctBy { it.lowercase() }
+        val effectiveBaseSkipTexts = (hardcoded.skipTexts + baseline.skipTexts)
+            .mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+            .distinctBy { it.lowercase() }
+        val effectiveBaseExcluded = (hardcoded.excludedPackages + baseline.excludedPackages)
+            .mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() && it.lowercase() != AdDetectionRules.YOUTUBE_PACKAGE } }
+            .distinctBy { it.lowercase() }
+
+        if (remote == null) {
+            return RemoteRulesConfig(
+                version = maxOf(1, baseline.version),
+                adActivities = effectiveBaseAdActivities,
+                skipTexts = effectiveBaseSkipTexts,
+                excludedPackages = effectiveBaseExcluded
+            )
+        }
+
+        val mergedActivities = (effectiveBaseAdActivities + remote.adActivities)
+            .mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() && !s.lowercase().contains("unityplayer") } }
+            .distinctBy { it.lowercase() }
+        val mergedSkipTexts = (effectiveBaseSkipTexts + remote.skipTexts)
+            .mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+            .distinctBy { it.lowercase() }
+        val mergedExcluded = (effectiveBaseExcluded + remote.excludedPackages)
+            .mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() && it.lowercase() != AdDetectionRules.YOUTUBE_PACKAGE } }
+            .distinctBy { it.lowercase() }
+
+        return RemoteRulesConfig(
+            version = maxOf(baseline.version, remote.version, 1),
+            adActivities = mergedActivities,
+            skipTexts = mergedSkipTexts,
+            excludedPackages = mergedExcluded
+        )
+    }
+}
+
 /**
  * Loads bundled/cached `rules.json`, fetches live updates from GitHub, caches them locally,
  * and hot-reloads them straight into [AdDetectionRules].
@@ -247,31 +305,25 @@ class RemoteRulesManager(
     val ruleCounts: StateFlow<RemoteRuleCounts> = _ruleCounts.asStateFlow()
 
     fun loadAndApplyCachedOrBundledRules() {
+        val baseline = loadBundledOrHardcodedBaseline()
         val cachedConfig = if (cacheFile.exists()) {
             runCatching { RemoteRulesParser.parse(cacheFile.readText()) }.getOrNull()
         } else {
             null
         }
-        val bundledConfig = runCatching {
-            appContext.assets.open(BUNDLED_ASSET_NAME).bufferedReader().use {
-                RemoteRulesParser.parse(it.readText())
-            }
-        }.getOrNull()
 
-        val chosen = when {
-            cachedConfig != null && bundledConfig != null -> {
-                if (cachedConfig.version >= bundledConfig.version) cachedConfig else bundledConfig
+        val merged = when {
+            cachedConfig != null && cachedConfig.version >= baseline.version -> {
+                RemoteRulesMerger.mergeWithBaseline(cachedConfig, baseline)
             }
-            cachedConfig != null -> cachedConfig
-            else -> bundledConfig
+            else -> baseline
         }
 
-        if (chosen != null) {
-            applyConfig(chosen)
-        }
+        applyConfig(merged)
     }
 
     suspend fun syncFromRemoteNow(): RemoteRulesSyncResult = withContext(Dispatchers.IO) {
+        val baseline = loadBundledOrHardcodedBaseline()
         try {
             val request = Request.Builder()
                 .url(REMOTE_RULES_URL)
@@ -281,23 +333,38 @@ class RemoteRulesManager(
 
             client.newCall(request).execute().use { response ->
                 if (!response.isSuccessful) {
+                    loadAndApplyCachedOrBundledRules()
                     return@withContext RemoteRulesSyncResult.Error(
                         "تعذر تحميل القواعد (رمز الحالة: ${response.code})"
                     )
                 }
                 val body = response.body?.string().orEmpty()
                 val parsed = RemoteRulesParser.parse(body)
-                    ?: return@withContext RemoteRulesSyncResult.Error("تنسيق ملف rules.json غير صالح.")
+                if (parsed == null) {
+                    loadAndApplyCachedOrBundledRules()
+                    return@withContext RemoteRulesSyncResult.Error("تنسيق ملف rules.json غير صالح.")
+                }
 
+                val merged = RemoteRulesMerger.mergeWithBaseline(parsed, baseline)
                 runCatching { cacheFile.writeText(body) }
-                applyConfig(parsed)
+                applyConfig(merged)
                 val now = System.currentTimeMillis()
                 repository.recordRulesSynced(now)
-                RemoteRulesSyncResult.Success(parsed, now)
+                RemoteRulesSyncResult.Success(merged, now)
             }
         } catch (_: Exception) {
+            loadAndApplyCachedOrBundledRules()
             RemoteRulesSyncResult.Error("تعذر الاتصال بالإنترنت لتحديث القواعد.")
         }
+    }
+
+    private fun loadBundledOrHardcodedBaseline(): RemoteRulesConfig {
+        val bundledConfig = runCatching {
+            appContext.assets.open(BUNDLED_ASSET_NAME).bufferedReader().use {
+                RemoteRulesParser.parse(it.readText())
+            }
+        }.getOrNull()
+        return RemoteRulesMerger.mergeWithBaseline(bundledConfig, RemoteRulesMerger.hardcodedBaselineConfig())
     }
 
     private fun applyConfig(config: RemoteRulesConfig) {

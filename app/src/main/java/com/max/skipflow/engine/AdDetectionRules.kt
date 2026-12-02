@@ -238,8 +238,75 @@ object AdDetectionRules {
         "skip ad",
         "skip ads",
         "close ad",
-        "continue to app"
+        "continue to app",
+        "adchoices",
+        "ad choices",
+        "get it on google play"
     )
+
+    private val downloadOrInstallKeywords = listOf(
+        "تنزيل",
+        "تثبيت",
+        "install",
+        "download"
+    )
+
+    private val stripUnmistakableAdKeywords = listOf(
+        "adchoices",
+        "ad choices",
+        "get it on google play",
+        "google play",
+        "play store",
+        "متجر play",
+        "متجر بلاي",
+        "sponsored",
+        "اعرف المزيد",
+        "learn more",
+        "تخطي الإعلان",
+        "تخطي الاعلان",
+        "تخطي الإعلانات",
+        "إغلاق الإعلان",
+        "اغلاق الاعلان",
+        "skip ad",
+        "skip ads",
+        "close ad",
+        "continue to app",
+        "المتابعة إلى التطبيق",
+        "المتابعة الى التطبيق"
+    )
+
+    private val topCornerActionOrMuteTokens = setOf(
+        "x",
+        "×",
+        "✕",
+        "✖",
+        ">",
+        ">>",
+        "> >",
+        ">|",
+        "|>",
+        "> |",
+        "| >",
+        "»"
+    )
+
+    private val topCornerMuteKeywords = listOf(
+        "mute",
+        "unmute",
+        "sound",
+        "audio",
+        "volume",
+        "كتم",
+        "صوت",
+        "skip",
+        "تخطي"
+    )
+
+    val BASELINE_SKIP_TEXTS: List<String> =
+        (skipContainsKeywords + explicitAdOnlySkipOrCloseKeywords).distinct()
+
+    val BASELINE_EXCLUDED_PACKAGES: List<String> =
+        strictExcludedPackages.toList()
 
     private val excludedCornerIconKeywords = listOf(
         "account",
@@ -408,14 +475,88 @@ object AdDetectionRules {
         text: CharSequence?,
         contentDescription: CharSequence?
     ): Boolean {
-        val normText = normalizeText(text, maxLength = 64)
-        val normDesc = normalizeText(contentDescription, maxLength = 64)
+        if (isGooglePlayAdvancePill(text, contentDescription)) return true
+        val normText = normalizeText(text, maxLength = 96)
+        val normDesc = normalizeText(contentDescription, maxLength = 96)
         return matchesExplicitAdContextText(normText) || matchesExplicitAdContextText(normDesc)
     }
 
     private fun matchesExplicitAdContextText(normalized: String?): Boolean {
         if (normalized == null) return false
         return explicitAdContextKeywords.any { keyword -> normalized.contains(keyword, ignoreCase = true) }
+    }
+
+    fun isGetItOnBadgeText(raw: CharSequence?): Boolean {
+        val norm = normalizeText(raw, maxLength = 64) ?: return false
+        return norm.contains("get it on")
+    }
+
+    fun isDownloadOrInstallCtaText(raw: CharSequence?): Boolean {
+        val norm = normalizeText(raw, maxLength = 48) ?: return false
+        return downloadOrInstallKeywords.any { kw -> norm == kw || norm.contains(kw) }
+    }
+
+    fun isTopCornerActionOrMuteSignal(
+        viewIdResourceName: String?,
+        text: CharSequence?,
+        contentDescription: CharSequence?
+    ): Boolean {
+        val normText = normalizeText(text, maxLength = 24)
+        val normDesc = normalizeText(contentDescription, maxLength = 40)
+        if (normText != null && (normText in topCornerActionOrMuteTokens || isChevronOrSkipText(normText, null))) {
+            return true
+        }
+        if (normDesc != null && (normDesc in topCornerActionOrMuteTokens || isChevronOrSkipText(null, normDesc))) {
+            return true
+        }
+        val combined = listOfNotNull(
+            viewIdResourceName?.trim()?.lowercase(),
+            normText,
+            normDesc
+        ).joinToString(" ")
+        if (combined.isEmpty()) return false
+        return topCornerMuteKeywords.any { combined.contains(it) }
+    }
+
+    fun isUnmistakableStripAdText(raw: CharSequence?): String? {
+        val norm = normalizeText(raw, maxLength = 96) ?: return null
+        if (isGooglePlayAdvancePill(norm, null)) {
+            return "Google Play >>"
+        }
+        stripUnmistakableAdKeywords.firstOrNull { norm.contains(it, ignoreCase = true) }?.let { kw ->
+            return kw
+        }
+        if (norm == "إعلان" ||
+            norm == "اعلان" ||
+            norm.startsWith("إعلان ") ||
+            norm.startsWith("اعلان ") ||
+            norm.endsWith(" إعلان") ||
+            norm.endsWith(" اعلان") ||
+            norm.contains("· إعلان") ||
+            norm.contains("· اعلان") ||
+            norm.contains("إعلان ·") ||
+            norm.contains("اعلان ·") ||
+            norm.contains("إعلان ممول") ||
+            norm.contains("اعلان ممول")
+        ) {
+            return "إعلان"
+        }
+        return null
+    }
+
+    fun evaluatePairedAdSignals(
+        sawGooglePlay: Boolean,
+        sawGetItOn: Boolean,
+        sawDownloadOrInstall: Boolean,
+        sawTopCornerActionOrMute: Boolean
+    ): Boolean {
+        if (sawGooglePlay && (sawGetItOn || sawDownloadOrInstall || sawTopCornerActionOrMute)) {
+            return true
+        }
+        if (sawDownloadOrInstall && sawTopCornerActionOrMute) {
+            return true
+        }
+        return false
     }
 
     fun isTtRewardExpressActivity(className: CharSequence?): Boolean {

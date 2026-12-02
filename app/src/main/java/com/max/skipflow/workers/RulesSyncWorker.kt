@@ -25,7 +25,10 @@ class RulesSyncWorker(
         val app = applicationContext as? SkipFlowApplication ?: return Result.failure()
         return when (app.container.remoteRulesManager.syncFromRemoteNow()) {
             is RemoteRulesSyncResult.Success -> Result.success()
-            is RemoteRulesSyncResult.Error -> Result.retry()
+            is RemoteRulesSyncResult.Error -> {
+                app.container.remoteRulesManager.loadAndApplyCachedOrBundledRules()
+                Result.retry()
+            }
         }
     }
 
