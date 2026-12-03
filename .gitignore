@@ -38,6 +38,7 @@ captures/
 *.keystore
 *.env
 secrets.properties
+keystore.properties
 
 # OS / Editor
 .DS_Store
